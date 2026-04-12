@@ -738,12 +738,16 @@ function resetIdleTimer() {
   lastActivity = Date.now();
 }
 
+// Shared guard: headed and tunnel modes should never auto-terminate.
+// Used by both idle timer and parent-process watchdog.
+function shouldSuppressAutoShutdown(): boolean {
+  if (browserManager.getConnectionMode() === 'headed') return true;
+  if (tunnelActive) return true;
+  return false;
+}
+
 const idleCheckInterval = setInterval(() => {
-  // Headed mode: the user is looking at the browser. Never auto-die.
-  // Only shut down when the user explicitly disconnects or closes the window.
-  if (browserManager.getConnectionMode() === 'headed') return;
-  // Tunnel mode: remote agents may send commands sporadically. Never auto-die.
-  if (tunnelActive) return;
+  if (shouldSuppressAutoShutdown()) return;
   if (Date.now() - lastActivity > IDLE_TIMEOUT_MS) {
     console.log(`[browse] Idle for ${IDLE_TIMEOUT_MS / 1000}s, shutting down`);
     shutdown();
@@ -751,18 +755,37 @@ const idleCheckInterval = setInterval(() => {
 }, 60_000);
 
 // ─── Parent-Process Watchdog ────────────────────────────────────────
-// When the spawning CLI process (e.g. a Claude Code session) exits, this
-// server can become an orphan — keeping chrome-headless-shell alive and
-// causing console-window flicker on Windows. Poll the parent PID every 15s
-// and self-terminate if it is gone.
+// When the spawning CLI process exits, this server can become an orphan,
+// keeping chrome-headless-shell alive (causes console-window flicker on
+// Windows). Poll the parent PID every 15s and self-terminate if gone.
+//
+// Caveat: BROWSE_PARENT_PID is set to the CLI's process.pid, which is
+// short-lived (the CLI exits after spawning the server). In headless mode
+// the CLI auto-restarts the server on next call, so the watchdog acts as
+// a fast garbage collector for idle headless servers. In headed/tunnel
+// mode the user controls the browser lifetime, so the watchdog must not
+// interfere. A grace period prevents killing servers that are actively
+// receiving commands through new CLI invocations.
 const BROWSE_PARENT_PID = parseInt(process.env.BROWSE_PARENT_PID || '0', 10);
+const WATCHDOG_GRACE_MS = 30_000; // skip kill if a command arrived within this window
+let watchdogInterval: ReturnType<typeof setInterval> | null = null;
 if (BROWSE_PARENT_PID > 0) {
-  setInterval(() => {
+  watchdogInterval = setInterval(() => {
+    if (shouldSuppressAutoShutdown()) return;
     try {
-      process.kill(BROWSE_PARENT_PID, 0); // signal 0 = existence check only, no signal sent
-    } catch {
-      console.log(`[browse] Parent process ${BROWSE_PARENT_PID} exited, shutting down`);
-      shutdown();
+      process.kill(BROWSE_PARENT_PID, 0); // signal 0 = existence check only
+    } catch (err: any) {
+      // ESRCH = process doesn't exist (parent is gone).
+      // Any other code (EPERM, EINVAL, platform-specific) = treat as alive.
+      if (err?.code !== 'ESRCH') return;
+      // Parent is gone. But the CLI is short-lived — each `$B` call is a
+      // new process, so this fires within seconds of server start. Only
+      // shut down if the server has also been idle (no recent commands),
+      // meaning no client is actively using it.
+      if (Date.now() - lastActivity > WATCHDOG_GRACE_MS) {
+        console.log(`[browse] Parent process ${BROWSE_PARENT_PID} exited and server idle, shutting down`);
+        shutdown();
+      }
     }
   }, 15_000);
 }
@@ -1179,6 +1202,7 @@ async function shutdown() {
   saveSession(); // Persist chat history before exit
   if (sidebarSession?.worktreePath) removeWorktree(sidebarSession.worktreePath);
   if (agentHealthInterval) clearInterval(agentHealthInterval);
+  if (watchdogInterval) clearInterval(watchdogInterval);
   clearInterval(flushInterval);
   clearInterval(idleCheckInterval);
   await flushBuffers(); // Final flush (async now)

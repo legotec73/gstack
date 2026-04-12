@@ -61,8 +61,10 @@
 ## [0.15.15.1] - 2026-04-06
 
 ### Fixed
-- pair-agent tunnel drops after 15 seconds. The browse server was monitoring its parent process ID and self-terminating when the CLI exited. Now pair-agent sessions disable the parent watchdog so the server and tunnel stay alive.
-- `$B connect` crashes with "domains is not defined". A stray variable reference in the headed-mode status check prevented GStack Browser from initializing properly.
+- Parent-process watchdog kills headed Chromium after 15 seconds. The watchdog now checks connection mode (headed/tunnel) and a 30-second activity grace period before shutting down, mirroring the idle timer guards. Headless mode is unchanged.
+- `$B connect` crashes with "domains is not defined". A stray variable reference in the disconnect command body prevented proper cleanup.
+- Watchdog error handling only checked EPERM; now correctly treats only ESRCH as "parent gone" and ignores all other error codes.
+- Pair-agent connect subprocess leaks BROWSE_PARENT_PID from parent environment, causing premature server termination. Now explicitly sets BROWSE_PARENT_PID=0 to disable the watchdog.
 
 ## [0.15.15.0] - 2026-04-06
 
